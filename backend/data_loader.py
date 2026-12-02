@@ -238,6 +238,7 @@ def _load_energy_daily() -> pd.DataFrame:
 
 
 def get_energy_daily() -> pd.DataFrame:
+    _check_for_changes()
     return _energy_cache.get(_load_energy_daily)
 
 
@@ -453,7 +454,9 @@ def _load_all() -> dict[str, pd.DataFrame]:
 
 
 def get_tables() -> dict[str, pd.DataFrame]:
-    """Cached BigQuery reads (TTL: BACKEND_CACHE_TTL_SECONDS, default 300s)."""
+    """Cached BigQuery reads. Reloaded when a source table changes (see
+    _check_for_changes); BACKEND_CACHE_TTL_SECONDS is only a safety net."""
+    _check_for_changes()
     return _cache.get(_load_all)
 
 
@@ -464,6 +467,80 @@ def refresh() -> None:
     _crosstab_cache.invalidate()
     _soh_cache.invalidate()
     _energy_cache.invalidate()
+
+
+# Change detection: instead of reloading every TTL whether or not anything
+# changed, ask BigQuery (free table metadata, no data scanned) at most every
+# BACKEND_CHANGE_CHECK_SECONDS whether any source table was modified, and
+# reload only then. A change is acted on once it is BACKEND_CHANGE_SETTLE_SECONDS
+# old, so a delete-then-insert load is never caught half-way.
+CHANGE_CHECK_SECONDS = float(os.environ.get("BACKEND_CHANGE_CHECK_SECONDS", "30"))
+CHANGE_SETTLE_SECONDS = float(os.environ.get("BACKEND_CHANGE_SETTLE_SECONDS", "45"))
+_change_lock = threading.Lock()
+_last_change_check = 0.0
+_data_version: tuple | None = None
+
+
+def _watched_table_refs() -> list[str]:
+    s = get_settings()
+    util = s.utilization_api_table_ref if UTILIZATION_SOURCE == "api" else s.utilization_table_ref
+    return [
+        util,
+        s.odometer_resolved_table_ref,
+        s.energy_daily_table_ref,
+        s.dim_vehicle_table_ref,
+        s.dim_customer_table_ref,
+        s.mileage_soc_table_ref,
+        s.soh_latest_table_ref,
+    ]
+
+
+def _fetch_data_version() -> tuple:
+    client = get_client()
+
+    def modified(ref: str):
+        try:
+            return client.get_table(ref).modified
+        except NotFound:
+            return None
+
+    refs = _watched_table_refs()
+    with ThreadPoolExecutor(max_workers=len(refs)) as pool:
+        return tuple(pool.map(modified, refs))
+
+
+def _check_for_changes() -> None:
+    """At most once per CHANGE_CHECK_SECONDS: if any source table changed
+    since the last check (and the change has settled), drop all caches so the
+    next read reloads. Never raises -- on any error the cached data is kept."""
+    global _last_change_check, _data_version
+    now = time.monotonic()
+    if now - _last_change_check < CHANGE_CHECK_SECONDS:
+        return
+    if not _change_lock.acquire(blocking=False):
+        return  # another request is already checking
+    try:
+        _last_change_check = now
+        try:
+            version = _fetch_data_version()
+        except Exception:
+            logger.warning("Change check failed; keeping cached data", exc_info=True)
+            return
+        if _data_version is None:
+            _data_version = version
+            return
+        if version == _data_version:
+            return
+        newest = max((m for m in version if m is not None), default=None)
+        if newest is not None:
+            age = (dt.datetime.now(dt.timezone.utc) - newest).total_seconds()
+            if age < CHANGE_SETTLE_SECONDS:
+                return  # a load may still be running; look again next check
+        logger.info("BigQuery source data changed; reloading caches")
+        refresh()
+        _data_version = version
+    finally:
+        _change_lock.release()
 
 
 def _apply_distance_source(df_clean: pd.DataFrame, odometer_df: pd.DataFrame) -> pd.DataFrame:
@@ -651,4 +728,5 @@ def _load_soh_odometer() -> pd.DataFrame:
 
 
 def get_soh_odometer() -> pd.DataFrame:
+    _check_for_changes()
     return _soh_cache.get(_load_soh_odometer)
